@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 # Spotify theming with Spicetify: the "Rice" theme (AppData/Roaming/spicetify/Themes/Rice,
 # generated from rice.yaml) and the rice-start.js extension. Runs on every apply but only patches Spotify when the theme, Spotify
-# or Spicetify changed. Spotify's self-updates would undo the patch, so they are blocked (below).
+# or Spicetify changed. Spotify's self-updates would undo the patch, so they are blocked (below, on every apply).
 # Doesn't restart Spotify; a running Spotify picks the theme up on its next start.
 
 $spotify = Join-Path $env:APPDATA 'Spotify\Spotify.exe'
@@ -13,6 +13,29 @@ if (-not (Test-Path (Join-Path $env:APPDATA 'Spotify\prefs'))) {
 }
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not (Get-Command spicetify -ErrorAction SilentlyContinue)) { exit 0 }
+
+# Stop Spotify's self-updates: each one silently replaces xpui.spa and drops the theme until the
+# next apply. Spotify then updates only through winget (`winget upgrade Spotify.Spotify`), and the
+# next apply sees the new version and re-patches.
+# Not `spicetify spotify-updates block`: it patches the update endpoint in Spotify.exe, which moved
+# into Spotify.dll in 1.2.70 ("Can't find update endpoint in executable", nothing blocked), and
+# Spotify.dll checks its signature (patched, Spotify exits with 0x80000003 at start).
+# Instead deny the user access to %LOCALAPPDATA%\Spotify\Update, where Spotify downloads the new
+# version before installing it on the next start. Works while Spotify runs; checked on every apply.
+# Undo: icacls "%LOCALAPPDATA%\Spotify\Update" /remove:d <your SID>
+$updateDir = Join-Path $env:LOCALAPPDATA 'Spotify\Update'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$denied = (Test-Path $updateDir) -and @((Get-Acl $updateDir).Access | Where-Object {
+        $_.AccessControlType -eq 'Deny' -and
+        $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -eq $sid
+    }).Count -gt 0
+if (-not $denied) {
+    if (Test-Path $updateDir) { Remove-Item $updateDir -Recurse -Force }  # a downloaded update
+    New-Item -ItemType Directory -Force $updateDir | Out-Null
+    $out = & icacls $updateDir /deny "*$($sid.Value):(OI)(CI)F" 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed, Spotify's self-updates are not blocked:`n$out" }
+    Write-Host "==> Spicetify: blocked Spotify's self-updates"
+}
 
 $theme = Join-Path $env:APPDATA 'spicetify\Themes\Rice'
 $extension = Join-Path $env:APPDATA 'spicetify\Extensions\rice-start.js'
@@ -50,18 +73,6 @@ if (-not $r.Ok -and $hasBackup) {
     $r = Invoke-Spicetify $retry
 }
 if (-not $r.Ok) { throw "spicetify apply failed:`n$($r.Output)" }
-
-# Stop Spotify's self-updates: each one silently replaces xpui.spa and drops the theme until the
-# next apply. Spotify then updates only through winget (`winget upgrade Spotify.Spotify`), and the
-# next apply sees the new version and re-patches (a new Spotify.exe also needs re-blocking).
-# Patching Spotify.exe fails while Spotify runs: skip, and leave the state hash unwritten so the
-# next apply tries again.
-if (Get-Process Spotify -ErrorAction SilentlyContinue) {
-    Write-Host '==> Spicetify: theme applied; Spotify is running, so its self-updates are not blocked yet (close it and apply again)'
-    exit 0
-}
-$r = Invoke-Spicetify @('spotify-updates', 'block')
-if (-not $r.Ok) { throw "spicetify spotify-updates block failed:`n$($r.Output)" }
 
 New-Item -ItemType Directory -Force (Split-Path $stateFile) | Out-Null
 Set-Content $stateFile $hash -Encoding ascii
