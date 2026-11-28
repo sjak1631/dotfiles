@@ -1,0 +1,70 @@
+{{- if eq .machine "desktop" -}}
+$ErrorActionPreference = 'Stop'
+
+# Night mode (.chezmoidata/night.yaml): {{ .night.start }}-{{ .night.end }}, brightness {{ .night.brightness.day }} -> {{ .night.brightness.night }}
+# night.ps1: {{ include "dot_local/bin/night.ps1.tmpl" | sha256sum }}
+
+# 1. Night light schedule ("Set hours"), written to the settings blobs the Settings app uses
+#    (the global one and, on newer builds, a per-device one). Windows picks the change up right away.
+#    Blob layout: 43 42 01 00 0A 02 01 00 2A 06 <unix time> 2A 2B 0E <len> <payload> 00 00 00
+#    payload:     43 42 01 00 [02 01 = schedule on] CA 14 <start> CA 1E <end> <rest: strength, ...>
+#    time:        0E <hour> [2E <minute>] 00
+function Get-Varint([long]$v) {
+    $bytes = @()
+    do { $b = $v -band 0x7F; $v = $v -shr 7; if ($v) { $b = $b -bor 0x80 }; $bytes += $b } while ($v)
+    $bytes
+}
+function Get-BlobTime([string]$time) {
+    $t = [TimeSpan]$time
+    @(0x0E, $t.Hours) + $(if ($t.Minutes) { @(0x2E, $t.Minutes) } else { @() }) + @(0x00)
+}
+
+$store = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current'
+$keys = Get-ChildItem $store -Recurse | Where-Object PSChildName -Match '^windows\.data\.bluelightreduction\.settings(perdevice)?$'
+if (-not $keys) { Write-Host '==> night light: no settings yet (open Settings > Display > Night light once), skip' }
+foreach ($key in $keys) {
+    $data = [byte[]](Get-ItemProperty $key.PSPath).Data
+    $i = 10; while ($data[$i] -band 0x80) { $i++ }; $i++  # skip the timestamp
+    if ($data[$i] -ne 0x2A -or $data[$i + 1] -ne 0x2B -or $data[$i + 2] -ne 0x0E) { throw "night light: unknown blob layout ($($key.PSChildName))" }
+    $payload = $data[($i + 4)..($i + 3 + $data[$i + 3])]
+    $j = 4; while (-not ($payload[$j] -eq 0xCA -and $payload[$j + 1] -eq 0x1E)) { $j++ }  # end time
+    $j += 2; while ($payload[$j] -ne 0) { $j++ }; $j++
+    $rest = if ($j -lt $payload.Length) { $payload[$j..($payload.Length - 1)] } else { @() }
+
+    $new = [byte[]](@(0x43, 0x42, 0x01, 0x00, 0x02, 0x01, 0xCA, 0x14) + (Get-BlobTime '{{ .night.start }}') + @(0xCA, 0x1E) + (Get-BlobTime '{{ .night.end }}') + $rest)
+    if ([Convert]::ToBase64String($new) -eq [Convert]::ToBase64String([byte[]]$payload)) { continue }
+    $blob = [byte[]](@(0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06) + (Get-Varint ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) +
+        @(0x2A, 0x2B, 0x0E, $new.Length) + $new + @(0, 0, 0))
+    Set-ItemProperty $key.PSPath -Name Data -Value $blob -Type Binary
+    Write-Host "==> night light: scheduled {{ .night.start }}-{{ .night.end }} ($($key.PSChildName))"
+}
+
+# 2. Brightness: night.ps1 at both switch times, and at logon / unlock / wake (the PC may have been
+#    off or asleep at the switch time). It works out day or night from the clock itself.
+$user = "$env:USERDOMAIN\$env:USERNAME"
+$system32 = Join-Path $env:SystemRoot 'System32'
+$script = Join-Path $HOME '.local\bin\night.ps1'
+$action = New-ScheduledTaskAction -Execute (Join-Path $system32 'conhost.exe') `
+    -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$script`"" -WorkingDirectory (Split-Path $script)
+
+$stateClass = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskSessionStateChangeTrigger'
+$unlock = New-CimInstance -CimClass $stateClass -ClientOnly -Property @{ StateChange = 8; UserId = $user; Enabled = $true }  # 8 = session unlock
+$eventClass = Get-CimClass -Namespace 'Root/Microsoft/Windows/TaskScheduler' -ClassName 'MSFT_TaskEventTrigger'
+$wake = New-CimInstance -CimClass $eventClass -ClientOnly -Property @{ Enabled = $true; Subscription =
+    "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select></Query></QueryList>" }
+$triggers = @(
+    New-ScheduledTaskTrigger -Daily -At '{{ .night.start }}'
+    New-ScheduledTaskTrigger -Daily -At '{{ .night.end }}'
+    New-ScheduledTaskTrigger -AtLogOn -User $user
+    $unlock
+    $wake
+)
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'dotfiles-night' -Action $action -Trigger $triggers -Principal $principal `
+    -Settings $settings -Description 'Monitor brightness for the time of day (sjak1631/dotfiles)' -Force | Out-Null
+Write-Host '==> task registered: dotfiles-night'
+
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
+{{- end }}

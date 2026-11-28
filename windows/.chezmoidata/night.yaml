@@ -1,0 +1,8 @@
+# Night mode (desktop): Windows Night light (warm colors) and dimmer monitors between `start`
+# and `end`. Brightness is the monitors' own setting (0-100), changed over DDC/CI.
+night:
+  start: "22:00"
+  end: "07:00"
+  brightness:
+    day: 90
+    night: 50

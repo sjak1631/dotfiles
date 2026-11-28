@@ -1,0 +1,69 @@
+# Monitor brightness for the time of day: dimmer between {{ .night.start }} and {{ .night.end }} (.chezmoidata/night.yaml).
+# Run by the dotfiles-night task at those times, at logon, unlock and wake. Night light itself
+# (the warm colors) follows Windows' own schedule, set to the same times by run_onchange_after_32-night.ps1.
+param([ValidateSet('auto', 'day', 'night')][string]$Mode = 'auto')
+$ErrorActionPreference = 'Stop'
+
+if ($Mode -eq 'auto') {
+    $start = [TimeSpan]'{{ .night.start }}'; $end = [TimeSpan]'{{ .night.end }}'
+    $now = (Get-Date).TimeOfDay
+    $isNight = if ($start -lt $end) { $now -ge $start -and $now -lt $end } else { $now -ge $start -or $now -lt $end }
+    $Mode = if ($isNight) { 'night' } else { 'day' }
+}
+$level = if ($Mode -eq 'night') { {{ .night.brightness.night }} } else { {{ .night.brightness.day }} }
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class Ddc {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PHYSICAL_MONITOR { public IntPtr handle; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string name; }
+    delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, IntPtr rect, IntPtr data);
+
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+    [DllImport("dxva2.dll")] static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, out uint count);
+    [DllImport("dxva2.dll")] static extern bool GetPhysicalMonitorsFromHMONITOR(IntPtr hMonitor, uint count, [Out] PHYSICAL_MONITOR[] monitors);
+    [DllImport("dxva2.dll")] static extern bool DestroyPhysicalMonitors(uint count, PHYSICAL_MONITOR[] monitors);
+    [DllImport("dxva2.dll")] static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr monitor, byte code, IntPtr type, out uint current, out uint max);
+    [DllImport("dxva2.dll")] static extern bool SetVCPFeature(IntPtr monitor, byte code, uint value);
+
+    const byte BRIGHTNESS = 0x10;
+
+    // Sets the brightness of every monitor that answers DDC/CI; one line per monitor.
+    // Unchanged monitors aren't written to (each write goes to the monitor's EEPROM).
+    public static List<string> SetBrightness(uint level) {
+        var result = new List<string>();
+        EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (hMonitor, hdc, rect, data) => {
+            uint count;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMonitor, out count) || count == 0) return true;
+            var monitors = new PHYSICAL_MONITOR[count];
+            if (!GetPhysicalMonitorsFromHMONITOR(hMonitor, count, monitors)) return true;
+            foreach (var m in monitors) {
+                uint current, max;
+                if (!GetVCPFeatureAndVCPFeatureReply(m.handle, BRIGHTNESS, IntPtr.Zero, out current, out max)) {
+                    result.Add("FAIL " + m.name + ": no DDC/CI reply");
+                } else if (current == level) {
+                    result.Add("OK   " + m.name + ": " + level);
+                } else if (SetVCPFeature(m.handle, BRIGHTNESS, level)) {
+                    result.Add("OK   " + m.name + ": " + current + " -> " + level);
+                } else {
+                    result.Add("FAIL " + m.name + ": write refused");
+                }
+            }
+            DestroyPhysicalMonitors(count, monitors);
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+
+# Right after wake or unlock, monitors can still be coming out of standby and not answer yet
+for ($try = 1; $try -le 12; $try++) {
+    $result = [Ddc]::SetBrightness($level)
+    if ($result.Count -and -not ($result -match '^FAIL')) { break }
+    Start-Sleep -Seconds 5
+}
+$result | ForEach-Object { Write-Host "==> brightness ($Mode) $_" }
