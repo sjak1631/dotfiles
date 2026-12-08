@@ -3,8 +3,9 @@
 #   taskbar.ps1 show   - stop any watcher and restore the normal taskbar
 #   taskbar.ps1 watch  - hide, and keep it hidden while GlazeWM runs; once GlazeWM is gone,
 #                        restore the taskbar and exit. Also restarts Zebar and re-applies the
-#                        wallpaper once the monitor setup has settled after a change
-#                        (see RestartZebar, ApplyWallpaper)
+#                        wallpaper once the monitor setup has settled after a change, after
+#                        applying the desktop's monitor layout (see ApplyLayout, RestartZebar,
+#                        ApplyWallpaper), and starts Zebar again if it has crashed
 #
 # Hiding = auto-hide (frees the work area) + hidden taskbar windows. A hidden auto-hide taskbar
 # does not slide back in at the screen edge. Re-sending the auto-hide state, however, makes
@@ -15,6 +16,7 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Management -TypeDefi
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Management;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -161,14 +163,30 @@ public static class Taskbar {
         } catch { }
     }
 
+    // The desktop's monitor layout (display.ps1; not deployed on the laptop): e.g. the XREAL glasses
+    // as the only display while they are connected. Waits for it, so the layout has settled after.
+    static void ApplyLayout() {
+        string script = Environment.ExpandEnvironmentVariables(@"%USERPROFILE%\.local\bin\display.ps1");
+        if (!File.Exists(script)) return;
+        try {
+            using (var p = Process.Start(new ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script + "\"") {
+                UseShellExecute = false, CreateNoWindow = true }))
+                p.WaitForExit(30000);
+        } catch { }
+    }
+
     // Re-hides the taskbar the moment Explorer shows it, until GlazeWM exits
     public static void Watch() {
         Hide();
         uint hookedPid = 0;
         IntPtr hook = IntPtr.Zero;
 
+        // The monitors may have changed while nothing was watching (e.g. glasses plugged in before logon)
+        ApplyLayout();
         string displays = Displays();
         var displaysChangedAt = DateTime.MinValue;  // MinValue: no restart pending
+        var zebarSeenAt = DateTime.Now;
         var lastCheck = DateTime.MinValue;
         while (true) {
             Application.DoEvents();  // delivers the WinEvent callbacks
@@ -192,14 +210,27 @@ public static class Taskbar {
             SetAutoHide(true);
             foreach (var w in Windows()) if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
 
-            // Restart Zebar and re-apply the wallpaper 6 s after the last monitor change (once for
-            // a burst of changes)
+            // Apply the monitor layout, then restart Zebar and re-apply the wallpaper, 6 s after the
+            // last monitor change (once for a burst of changes). If the layout changed the monitors,
+            // wait for that change to settle instead.
             string now = Displays();
             if (now != displays) { displays = now; displaysChangedAt = DateTime.Now; }
             if (displaysChangedAt != DateTime.MinValue && (DateTime.Now - displaysChangedAt).TotalSeconds >= 6) {
+                ApplyLayout();
+                now = Displays();
+                if (now != displays) { displays = now; displaysChangedAt = DateTime.Now; continue; }
                 displaysChangedAt = DateTime.MinValue;
                 RestartZebar();
                 ApplyWallpaper();
+                zebarSeenAt = DateTime.Now;
+            }
+
+            // Zebar can crash (it once did on going to sleep) and nothing else starts it again:
+            // restart it once it has been gone for 10 s (GlazeWM starts it at logon, so not sooner)
+            if (Process.GetProcessesByName("zebar").Length > 0) zebarSeenAt = DateTime.Now;
+            else if (displaysChangedAt == DateTime.MinValue && (DateTime.Now - zebarSeenAt).TotalSeconds >= 10) {
+                RestartZebar();
+                zebarSeenAt = DateTime.Now;
             }
         }
         if (hook != IntPtr.Zero) UnhookWinEvent(hook);
